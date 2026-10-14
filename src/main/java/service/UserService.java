@@ -11,13 +11,13 @@ import java.security.SecureRandom;
 
 public class UserService {
     private static final String USER_REGEX =
-            "^[a-z0-9]{1,30}$";
+            "^[a-z]{1,30}$";
 
     private static final String PASSWORD_REGEX =
             "^[A-Za-z0-9]{1,20}$";
 
     private static final String EMAIL_REGEX =
-            "^[a-z0-9.]+@[a-z0-9]+(\\.[a-z]+){1,2}$";
+            "^[a-z0-9._-]+@[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$";
     
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -432,7 +432,7 @@ public class UserService {
         }
 
         if (!novoUsuario.isEmpty()
-                && !novoUsuario.matches("^[a-z0-9]{1,30}$")) {
+                && !novoUsuario.matches(USER_REGEX)) {
 
             return new UpdateUserResultado(
                 UpdateUserResultado.Status.DADOS_INVALIDOS
@@ -440,7 +440,7 @@ public class UserService {
         }
 
         if (!novaSenha.isEmpty()
-                && !novaSenha.matches("^[A-Za-z0-9]{1,20}$")) {
+                && !novaSenha.matches(PASSWORD_REGEX)) {
 
             return new UpdateUserResultado(
                 UpdateUserResultado.Status.DADOS_INVALIDOS
@@ -555,7 +555,7 @@ public class UserService {
         }
 
         if (password == null
-                || !password.matches("^[A-Za-z0-9]{1,20}$")) {
+                || !password.matches(PASSWORD_REGEX)) {
 
             return new DeleteUserResultado(
                 DeleteUserResultado.Status.SENHA_INVALIDA
