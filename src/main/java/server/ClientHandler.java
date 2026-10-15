@@ -10,12 +10,16 @@ import service.ReadUserResultado;
 import service.UpdateUserResultado;
 import service.DeleteUserResultado;
 
-import java.io.BufferedReader;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 
 public class ClientHandler implements Runnable {
     private final Socket socket;
@@ -26,6 +30,7 @@ public class ClientHandler implements Runnable {
         this.userService = new UserService();
     }
 
+
     @Override
     public void run() {
 
@@ -35,68 +40,128 @@ public class ClientHandler implements Runnable {
         );
 
         try (
-            BufferedReader reader = new BufferedReader(
-                new InputStreamReader(
-                    socket.getInputStream(),
-                    StandardCharsets.UTF_8
-                )
-            );
+            InputStream input = socket.getInputStream();
 
             PrintWriter writer = new PrintWriter(
-                socket.getOutputStream(),
-                true,
-                StandardCharsets.UTF_8
+                    socket.getOutputStream(),
+                    true,
+                    StandardCharsets.UTF_8
             )
         ) {
 
-            String jsonRecebido;
+            LinhaRecebida linha;
 
-            while ((jsonRecebido = reader.readLine()) != null) {
+            while ((linha = lerLinhaLimitada(input)) != null) {
+
+                // A mensagem ultrapassou o limite permitido.
+                if (linha.excedeuLimite) {
+                    enviarErro(writer,
+                            "Mensagem excede o tamanho maximo");
+                    continue;
+                }
+
+                // O protocolo exige que cada mensagem termine com LF.
+                if (!linha.terminouComLF) {
+                    enviarErro(writer, "Requisicao invalida");
+                    break;
+                }
+
+                String jsonRecebido = linha.texto;
 
                 System.out.println("Recebido do cliente:");
                 System.out.println(jsonRecebido);
 
-                Message mensagem = JsonUtil.fromJson(jsonRecebido);
+                
+        Message mensagem;
+        JsonObject objetoJson;
+
+        try {
+            JsonElement elemento = JsonParser.parseString(jsonRecebido);
+
+            if (!elemento.isJsonObject()) {
+                enviarErro(writer, "Requisicao invalida");
+                continue;
+            }
+
+            objetoJson = elemento.getAsJsonObject();
+
+            if (!objetoJson.has("op")
+                    || objetoJson.get("op").isJsonNull()
+                    || !objetoJson.get("op").isJsonPrimitive()
+                    || !objetoJson.get("op").getAsJsonPrimitive().isString()
+                    || objetoJson.get("op").getAsString().isBlank()) {
+
+                enviarErro(writer, "Requisicao invalida");
+                continue;
+            }
+
+            String op = objetoJson.get("op").getAsString();
+
+            String erroCampos = validarCampos(objetoJson, op);
+
+            if (erroCampos != null) {
+                Message resposta = new Message(op + "_response");
+                resposta.setStatus("400");
+                resposta.setMessage(erroCampos);
+
+                writer.print(JsonUtil.toJson(resposta));
+                writer.print('\n');
+                writer.flush();
+                continue;
+            }
+
+            mensagem = JsonUtil.fromJson(jsonRecebido);
+
+        } catch (RuntimeException e) {
+            enviarErro(writer, "Requisicao invalida");
+            continue;
+        }
+
+
+                // A operação é obrigatória.
+                if (mensagem == null
+                        || mensagem.getOp() == null
+                        || mensagem.getOp().isBlank()) {
+
+                    enviarErro(writer, "Requisicao invalida");
+                    continue;
+                }
 
                 System.out.println(
-                        "Operacao recebida: "
-                        + mensagem.getOp()
+                        "Operacao recebida: " + mensagem.getOp()
                 );
 
                 Message resposta;
 
-                if ("register".equals(mensagem.getOp())) {
+                switch (mensagem.getOp()) {
 
-                    resposta = processarCadastro(mensagem);
+                    case "register":
+                        resposta = processarCadastro(mensagem);
+                        break;
 
-                } else if ("login".equals(mensagem.getOp())) {
+                    case "login":
+                        resposta = processarLogin(mensagem);
+                        break;
 
-                    resposta = processarLogin(mensagem);
+                    case "logout":
+                        resposta = processarLogout(mensagem);
+                        break;
 
-                } else if ("logout".equals(mensagem.getOp())) {
+                    case "read_user":
+                        resposta = processarReadUser(mensagem);
+                        break;
 
-                    resposta = processarLogout(mensagem);
-                } else if ("read_user".equals(mensagem.getOp())) {
+                    case "update_user":
+                        resposta = processarUpdateUser(mensagem);
+                        break;
 
-                    resposta = processarReadUser(mensagem); 
-                }else if ("update_user".equals(mensagem.getOp())) {
+                    case "delete_user":
+                        resposta = processarDeleteUser(mensagem);
+                        break;
 
-                    resposta = processarUpdateUser(mensagem);
-
-                }else if ("delete_user".equals(mensagem.getOp())) {
-
-                    resposta = processarDeleteUser(mensagem);
-
-                }else {
-
-                    resposta = new Message(
-                            mensagem.getOp() + "_response"
-                    );
-
-                    resposta.setStatus("400");
-                    resposta.setMessage(
-                            "Operacao ainda nao implementada"
-                    );
+                    default:
+                        resposta = criarErro("Operacao desconhecida");
+                        break;
                 }
 
                 String jsonResposta = JsonUtil.toJson(resposta);
@@ -104,7 +169,10 @@ public class ClientHandler implements Runnable {
                 System.out.println("Enviando para o cliente:");
                 System.out.println(jsonResposta);
 
-                writer.println(jsonResposta);
+                // Envia LF (\n) explicitamente, inclusive no Windows.
+                writer.print(jsonResposta);
+                writer.print('\n');
+                writer.flush();
             }
 
         } catch (IOException e) {
@@ -119,12 +187,13 @@ public class ClientHandler implements Runnable {
             try {
                 socket.close();
             } catch (IOException e) {
-                // Ignora erro ao fechar socket
+                // Ignora erro ao fechar socket.
             }
 
             System.out.println("Cliente desconectado.");
         }
     }
+
 
     private Message processarCadastro(Message mensagem) {
 
@@ -384,6 +453,11 @@ public class ClientHandler implements Runnable {
                         "Dados em formato invalido"
                 );
                 break;
+                
+            case NENHUM_DADO:
+                resposta.setStatus("400");
+                resposta.setMessage("Nenhum dado para atualizar");
+                break;
 
             case TOKEN_INVALIDO:
                 resposta.setStatus("401");
@@ -435,11 +509,14 @@ public class ClientHandler implements Runnable {
                 );
                 break;
 
-            case SENHA_INVALIDA:
+            case SENHA_FORMATO_INVALIDO:
                 resposta.setStatus("400");
-                resposta.setMessage(
-                        "Senha invalida"
-                );
+                resposta.setMessage("Senha em formato invalido");
+                break;
+
+            case SENHA_INCORRETA:
+                resposta.setStatus("403");
+                resposta.setMessage("Senha incorreta");
                 break;
 
             case TOKEN_INVALIDO:
@@ -472,4 +549,166 @@ public class ClientHandler implements Runnable {
 
         return resposta;
     }
+    
+    
+private static final int TAMANHO_MAXIMO_MENSAGEM = 8192;
+
+    private static class LinhaRecebida {
+
+        private final String texto;
+        private final boolean excedeuLimite;
+        private final boolean terminouComLF;
+
+        private LinhaRecebida(
+                String texto,
+                boolean excedeuLimite,
+                boolean terminouComLF) {
+
+            this.texto = texto;
+            this.excedeuLimite = excedeuLimite;
+            this.terminouComLF = terminouComLF;
+        }
+    }
+
+    private LinhaRecebida lerLinhaLimitada(InputStream input)
+            throws IOException {
+
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+        int totalBytes = 0;
+        boolean excedeuLimite = false;
+        boolean terminouComLF = false;
+
+        int valor;
+
+        while ((valor = input.read()) != -1) {
+
+            totalBytes++;
+
+            if (totalBytes > TAMANHO_MAXIMO_MENSAGEM) {
+                excedeuLimite = true;
+            }
+
+            if (valor == '\n') {
+                terminouComLF = true;
+                break;
+            }
+
+            if (!excedeuLimite) {
+                buffer.write(valor);
+            }
+        }
+
+        // EOF sem nenhum byte significa que o cliente desconectou.
+        if (totalBytes == 0) {
+            return null;
+        }
+
+        String texto = buffer.toString(StandardCharsets.UTF_8);
+
+        return new LinhaRecebida(
+                texto,
+                excedeuLimite,
+                terminouComLF
+        );
+    }
+
+    private Message criarErro(String mensagemErro) {
+
+        Message resposta = new Message("error");
+        resposta.setStatus("400");
+        resposta.setMessage(mensagemErro);
+
+        return resposta;
+    }
+
+    private void enviarErro(
+            PrintWriter writer,
+            String mensagemErro) {
+
+        Message resposta = criarErro(mensagemErro);
+
+        writer.print(JsonUtil.toJson(resposta));
+        writer.print('\n');
+        writer.flush();
+    }
+    
+    
+    
+    private String validarCampos(JsonObject json, String op) {
+
+        String[] obrigatorios;
+        String[] conhecidos;
+
+        switch (op) {
+            case "register":
+                obrigatorios = new String[]{
+                    "op", "user", "email", "password"
+                };
+                conhecidos = obrigatorios;
+                break;
+
+            case "login":
+                obrigatorios = new String[]{
+                    "op", "email", "password"
+                };
+                conhecidos = obrigatorios;
+                break;
+
+            case "logout":
+            case "read_user":
+                obrigatorios = new String[]{
+                    "op", "token"
+                };
+                conhecidos = obrigatorios;
+                break;
+
+            case "update_user":
+                if (json.has("email")) {
+                    return "Dados em formato invalido";
+                }
+
+                obrigatorios = new String[]{
+                    "op", "token", "user", "password"
+                };
+                conhecidos = obrigatorios;
+                break;
+
+            case "delete_user":
+                obrigatorios = new String[]{
+                    "op", "token", "password"
+                };
+                conhecidos = obrigatorios;
+                break;
+
+            default:
+                // A operação desconhecida será tratada no switch do run().
+                return null;
+        }
+
+        // Verifica se os campos obrigatórios existem.
+        for (String campo : obrigatorios) {
+            if (!json.has(campo)) {
+                return "Dados em formato invalido";
+            }
+        }
+
+        // Valida os tipos apenas dos campos reconhecidos.
+        // Campos desconhecidos são ignorados.
+        for (String campo : conhecidos) {
+            JsonElement valor = json.get(campo);
+
+            if (valor == null
+                    || valor.isJsonNull()
+                    || !valor.isJsonPrimitive()
+                    || !valor.getAsJsonPrimitive().isString()) {
+                return "Dados em formato invalido";
+            }
+        }
+
+        return null;
+    }
+
+
+
 }

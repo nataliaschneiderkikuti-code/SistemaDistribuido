@@ -20,6 +20,7 @@ public class UserService {
             "^[a-z0-9._-]+@[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$";
     
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Object LOGIN_LOCK = new Object();
 
     public CadastroResultado cadastrarUsuario(
             String user,
@@ -131,151 +132,152 @@ public class UserService {
             String email,
             String password
     ) {
+        synchronized (LOGIN_LOCK) {
+            try {
 
-        try {
+                // Validação do email
+                if (email == null || !email.matches(EMAIL_REGEX)) {
+                    return new LoginResultado(
+                            LoginResultado.Status.EMAIL_INVALIDO
+                    );
+                }
 
-            // Validação do email
-            if (email == null || !email.matches(EMAIL_REGEX)) {
-                return new LoginResultado(
-                        LoginResultado.Status.EMAIL_INVALIDO
-                );
-            }
+                // Validação da senha
+                if (password == null || !password.matches(PASSWORD_REGEX)) {
+                    return new LoginResultado(
+                            LoginResultado.Status.SENHA_INVALIDA
+                    );
+                }
 
-            // Validação da senha
-            if (password == null || !password.matches(PASSWORD_REGEX)) {
-                return new LoginResultado(
-                        LoginResultado.Status.SENHA_INVALIDA
-                );
-            }
+                String sql = """
+                    SELECT id, password, role, token, token_last_activity
+                    FROM users
+                    WHERE email = ?
+                    """;
 
-            String sql = """
-                SELECT id, password, role, token, token_last_activity
-                FROM users
-                WHERE email = ?
-                """;
+                try (Connection conexao = Database.conectar();
+                     PreparedStatement statement =
+                             conexao.prepareStatement(sql)) {
 
-            try (Connection conexao = Database.conectar();
-                 PreparedStatement statement =
-                         conexao.prepareStatement(sql)) {
+                    statement.setString(1, email);
 
-                statement.setString(1, email);
+                    try (ResultSet resultado = statement.executeQuery()) {
 
-                try (ResultSet resultado = statement.executeQuery()) {
-
-                    // Email não encontrado
-                    if (!resultado.next()) {
-                        return new LoginResultado(
-                                LoginResultado.Status.CREDENCIAIS_INCORRETAS
-                        );
-                    }
-
-                    String senhaBanco =
-                            resultado.getString("password");
-
-                    // Senha incorreta
-                    if (!senhaBanco.equals(password)) {
-                        return new LoginResultado(
-                                LoginResultado.Status.CREDENCIAIS_INCORRETAS
-                        );
-                    }
-
-                    String tokenAtual =
-                            resultado.getString("token");
-
-                    long ultimaAtividade =
-                            resultado.getLong("token_last_activity");
-
-                    long agora =
-                            System.currentTimeMillis();
-
-                    // Verifica se existe uma sessão ativa
-                    if (tokenAtual != null) {
-
-                        long trintaMinutos =
-                                30L * 60L * 1000L;
-
-                        boolean sessaoExpirada =
-                                agora - ultimaAtividade
-                                >= trintaMinutos;
-
-                        if (!sessaoExpirada) {
-
+                        // Email não encontrado
+                        if (!resultado.next()) {
                             return new LoginResultado(
-                                    LoginResultado.Status.SESSAO_ATIVA
+                                    LoginResultado.Status.CREDENCIAIS_INCORRETAS
                             );
                         }
 
-                        // Sessão expirou.
-                        // Vamos invalidar o token antigo.
-                        String sqlExpirar = """
+                        String senhaBanco =
+                                resultado.getString("password");
+
+                        // Senha incorreta
+                        if (!senhaBanco.equals(password)) {
+                            return new LoginResultado(
+                                    LoginResultado.Status.CREDENCIAIS_INCORRETAS
+                            );
+                        }
+
+                        String tokenAtual =
+                                resultado.getString("token");
+
+                        long ultimaAtividade =
+                                resultado.getLong("token_last_activity");
+
+                        long agora =
+                                System.currentTimeMillis();
+
+                        // Verifica se existe uma sessão ativa
+                        if (tokenAtual != null) {
+
+                            long trintaMinutos =
+                                    30L * 60L * 1000L;
+
+                            boolean sessaoExpirada =
+                                    agora - ultimaAtividade
+                                    >= trintaMinutos;
+
+                            if (!sessaoExpirada) {
+
+                                return new LoginResultado(
+                                        LoginResultado.Status.SESSAO_ATIVA
+                                );
+                            }
+
+                            // Sessão expirou.
+                            // Vamos invalidar o token antigo.
+                            String sqlExpirar = """
+                                UPDATE users
+                                SET token = NULL,
+                                    token_last_activity = NULL
+                                WHERE id = ?
+                                """;
+
+                            try (PreparedStatement statementExpirar =
+                                         conexao.prepareStatement(sqlExpirar)) {
+
+                                statementExpirar.setInt(
+                                        1,
+                                        resultado.getInt("id")
+                                );
+
+                                statementExpirar.executeUpdate();
+                            }
+                        }
+
+                        // Gera um novo token
+                        String novoToken;
+
+                        do {
+                            novoToken = gerarToken();
+
+                        } while (tokenExiste(conexao, novoToken));
+
+                        String role =
+                                resultado.getString("role");
+
+                        // Salva o novo token e o horário da atividade
+                        String sqlAtualizar = """
                             UPDATE users
-                            SET token = NULL,
-                                token_last_activity = NULL
+                            SET token = ?,
+                                token_last_activity = ?
                             WHERE id = ?
                             """;
 
-                        try (PreparedStatement statementExpirar =
-                                     conexao.prepareStatement(sqlExpirar)) {
+                        try (PreparedStatement statementAtualizar =
+                                     conexao.prepareStatement(sqlAtualizar)) {
 
-                            statementExpirar.setInt(
-                                    1,
+                            statementAtualizar.setString(1, novoToken);
+                            statementAtualizar.setLong(2, agora);
+                            statementAtualizar.setInt(
+                                    3,
                                     resultado.getInt("id")
                             );
 
-                            statementExpirar.executeUpdate();
+                            statementAtualizar.executeUpdate();
                         }
-                    }
 
-                    // Gera um novo token
-                    String novoToken;
-
-                    do {
-                        novoToken = gerarToken();
-
-                    } while (tokenExiste(conexao, novoToken));
-
-                    String role =
-                            resultado.getString("role");
-
-                    // Salva o novo token e o horário da atividade
-                    String sqlAtualizar = """
-                        UPDATE users
-                        SET token = ?,
-                            token_last_activity = ?
-                        WHERE id = ?
-                        """;
-
-                    try (PreparedStatement statementAtualizar =
-                                 conexao.prepareStatement(sqlAtualizar)) {
-
-                        statementAtualizar.setString(1, novoToken);
-                        statementAtualizar.setLong(2, agora);
-                        statementAtualizar.setInt(
-                                3,
-                                resultado.getInt("id")
+                        return new LoginResultado(
+                                LoginResultado.Status.SUCESSO,
+                                novoToken,
+                                role
                         );
-
-                        statementAtualizar.executeUpdate();
                     }
-
-                    return new LoginResultado(
-                            LoginResultado.Status.SUCESSO,
-                            novoToken,
-                            role
-                    );
                 }
+
+            } catch (SQLException e) {
+
+                System.out.println(
+                        "Erro ao realizar login: "
+                        + e.getMessage()
+                );
+
+                return new LoginResultado(
+                        LoginResultado.Status.ERRO_BANCO
+                );
             }
-
-        } catch (SQLException e) {
-
-            System.out.println(
-                    "Erro ao realizar login: "
-                    + e.getMessage()
-            );
-
-            return new LoginResultado(
-                    LoginResultado.Status.ERRO_BANCO
-            );
         }
     }
     
@@ -430,6 +432,12 @@ public class UserService {
                 UpdateUserResultado.Status.DADOS_INVALIDOS
             );
         }
+        
+        if (novoUsuario.isEmpty() && novaSenha.isEmpty()) {
+            return new UpdateUserResultado(
+                UpdateUserResultado.Status.NENHUM_DADO
+            );
+        }
 
         if (!novoUsuario.isEmpty()
                 && !novoUsuario.matches(USER_REGEX)) {
@@ -558,7 +566,7 @@ public class UserService {
                 || !password.matches(PASSWORD_REGEX)) {
 
             return new DeleteUserResultado(
-                DeleteUserResultado.Status.SENHA_INVALIDA
+                DeleteUserResultado.Status.SENHA_FORMATO_INVALIDO
             );
         }
 
@@ -601,7 +609,7 @@ public class UserService {
 
             if (!senhaAtual.equals(password)) {
                 return new DeleteUserResultado(
-                    DeleteUserResultado.Status.SENHA_INVALIDA
+                    DeleteUserResultado.Status.SENHA_INCORRETA
                 );
             }
 
