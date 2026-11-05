@@ -35,6 +35,34 @@ public class Database {
              Statement statement = conexao.createStatement()) {
 
             statement.execute(sql);
+
+            String sqlSalas = """
+                CREATE TABLE IF NOT EXISTS rooms (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    capacity TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    resources TEXT NOT NULL,
+                    room_status TEXT NOT NULL DEFAULT 'active'
+                )
+                """;
+            statement.execute(sqlSalas);
+
+            // Conta administrativa padrao definida na regra 3.15 do protocolo.
+            int quantidadeAdmins;
+            try (var rs = statement.executeQuery(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin'")) {
+                quantidadeAdmins = rs.next() ? rs.getInt(1) : 0;
+            }
+            if (quantidadeAdmins == 0) {
+                statement.executeUpdate("""
+                    INSERT OR IGNORE INTO users
+                        (user, email, password, role, created_at)
+                    VALUES
+                        ('admin', 'admin@admin.com', 'admin', 'admin',
+                         datetime('now', 'localtime'))
+                    """);
+            }
         }
     }
 }

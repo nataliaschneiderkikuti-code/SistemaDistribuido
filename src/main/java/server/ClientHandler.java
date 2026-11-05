@@ -9,6 +9,11 @@ import service.LogoutResultado;
 import service.ReadUserResultado;
 import service.UpdateUserResultado;
 import service.DeleteUserResultado;
+import service.OperationResult;
+import service.RoomService;
+import java.util.List;
+import java.util.ArrayList;
+import java.util.Map;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -24,10 +29,12 @@ import java.io.InputStream;
 public class ClientHandler implements Runnable {
     private final Socket socket;
     private final UserService userService;
+    private final RoomService roomService;
 
     public ClientHandler(Socket socket) {
         this.socket = socket;
         this.userService = new UserService();
+        this.roomService = new RoomService();
     }
 
 
@@ -157,6 +164,42 @@ public class ClientHandler implements Runnable {
 
                     case "delete_user":
                         resposta = processarDeleteUser(mensagem);
+                        break;
+
+                    case "admin_list_users":
+                        resposta = processarAdminListUsers(mensagem);
+                        break;
+
+                    case "admin_read_user":
+                        resposta = processarAdminReadUser(mensagem);
+                        break;
+
+                    case "admin_update_user":
+                        resposta = processarAdminUpdateUser(mensagem);
+                        break;
+
+                    case "admin_delete_user":
+                        resposta = processarAdminDeleteUser(mensagem);
+                        break;
+
+                    case "create_room":
+                        resposta = processarCreateRoom(mensagem);
+                        break;
+
+                    case "list_rooms":
+                        resposta = processarListRooms(mensagem);
+                        break;
+
+                    case "read_room":
+                        resposta = processarReadRoom(mensagem);
+                        break;
+
+                    case "update_room":
+                        resposta = processarUpdateRoom(mensagem);
+                        break;
+
+                    case "delete_room":
+                        resposta = processarDeleteRoom(mensagem);
                         break;
 
                     default:
@@ -551,7 +594,89 @@ public class ClientHandler implements Runnable {
     }
     
     
-private static final int TAMANHO_MAXIMO_MENSAGEM = 8192;
+
+    private Message respostaOperacao(String op, OperationResult resultado) {
+        Message resposta = new Message(op + "_response");
+        resposta.setStatus(resultado.getStatus());
+        resposta.setMessage(resultado.getMessage());
+        Map<String,Object> dados = resultado.getData();
+        if (dados != null) {
+            if (dados.containsKey("count")) resposta.setCount((String) dados.get("count"));
+            if (dados.containsKey("users")) {
+                @SuppressWarnings("unchecked")
+                List<Map<String,Object>> users = (List<Map<String,Object>>) dados.get("users");
+                resposta.setUsers(users);
+            }
+            if (dados.containsKey("rooms")) {
+                @SuppressWarnings("unchecked")
+                List<Map<String,Object>> rooms = (List<Map<String,Object>>) dados.get("rooms");
+                resposta.setRooms(rooms);
+            }
+            if (dados.containsKey("room_id")) resposta.setRoomId((String) dados.get("room_id"));
+            if (dados.containsKey("user")) resposta.setUser((String) dados.get("user"));
+            if (dados.containsKey("email")) resposta.setEmail((String) dados.get("email"));
+            if (dados.containsKey("role")) resposta.setRole((String) dados.get("role"));
+            if (dados.containsKey("created_at")) resposta.setCreatedAt((String) dados.get("created_at"));
+            if (dados.containsKey("name")) resposta.setName((String) dados.get("name"));
+            if (dados.containsKey("capacity")) resposta.setCapacity((String) dados.get("capacity"));
+            if (dados.containsKey("location")) resposta.setLocation((String) dados.get("location"));
+            if (dados.containsKey("resources")) {
+                @SuppressWarnings("unchecked")
+                List<String> resources = (List<String>) dados.get("resources");
+                resposta.setResources(resources);
+            }
+            if (dados.containsKey("room_status")) resposta.setRoomStatus((String) dados.get("room_status"));
+        }
+        return resposta;
+    }
+
+    private Message processarAdminListUsers(Message m) {
+        return respostaOperacao("admin_list_users",
+                userService.listarUsuariosAdmin(m.getToken()));
+    }
+
+    private Message processarAdminReadUser(Message m) {
+        return respostaOperacao("admin_read_user",
+                userService.lerUsuarioAdmin(m.getToken(), m.getTargetUser()));
+    }
+
+    private Message processarAdminUpdateUser(Message m) {
+        return respostaOperacao("admin_update_user",
+                userService.atualizarUsuarioAdmin(m.getToken(), m.getTargetUser(),
+                        m.getUser(), m.getPassword(), m.getRole()));
+    }
+
+    private Message processarAdminDeleteUser(Message m) {
+        return respostaOperacao("admin_delete_user",
+                userService.deletarUsuarioAdmin(m.getToken(), m.getTargetUser()));
+    }
+
+    private Message processarCreateRoom(Message m) {
+        return respostaOperacao("create_room",
+                roomService.criarSala(m.getToken(), m.getName(), m.getCapacity(),
+                        m.getLocation(), m.getResources()));
+    }
+
+    private Message processarListRooms(Message m) {
+        return respostaOperacao("list_rooms", roomService.listarSalas(m.getToken()));
+    }
+
+    private Message processarReadRoom(Message m) {
+        return respostaOperacao("read_room", roomService.lerSala(m.getToken(), m.getRoomId()));
+    }
+
+    private Message processarUpdateRoom(Message m) {
+        return respostaOperacao("update_room",
+                roomService.atualizarSala(m.getToken(), m.getRoomId(), m.getName(),
+                        m.getCapacity(), m.getLocation(), m.getResources(), m.getRoomStatus()));
+    }
+
+    private Message processarDeleteRoom(Message m) {
+        return respostaOperacao("delete_room",
+                roomService.excluirSala(m.getToken(), m.getRoomId()));
+    }
+
+    private static final int TAMANHO_MAXIMO_MENSAGEM = 8192;
 
     private static class LinhaRecebida {
 
@@ -636,79 +761,101 @@ private static final int TAMANHO_MAXIMO_MENSAGEM = 8192;
     
     
     private String validarCampos(JsonObject json, String op) {
-
         String[] obrigatorios;
-        String[] conhecidos;
+        String[] strings;
+        boolean exigeResources = false;
+        String mensagemErro = "Dados em formato invalido";
 
         switch (op) {
             case "register":
-                obrigatorios = new String[]{
-                    "op", "user", "email", "password"
-                };
-                conhecidos = obrigatorios;
+                obrigatorios = new String[]{"op", "user", "email", "password"};
+                strings = obrigatorios;
                 break;
-
             case "login":
-                obrigatorios = new String[]{
-                    "op", "email", "password"
-                };
-                conhecidos = obrigatorios;
+                obrigatorios = new String[]{"op", "email", "password"};
+                strings = obrigatorios;
                 break;
-
             case "logout":
             case "read_user":
-                obrigatorios = new String[]{
-                    "op", "token"
-                };
-                conhecidos = obrigatorios;
+                obrigatorios = new String[]{"op", "token"};
+                strings = obrigatorios;
                 break;
-
+            case "admin_list_users":
+                obrigatorios = new String[]{"op", "token"};
+                strings = obrigatorios;
+                mensagemErro = "Token em formato invalido";
+                break;
+            case "list_rooms":
+                obrigatorios = new String[]{"op", "token"};
+                strings = obrigatorios;
+                mensagemErro = "Filtros em formato invalido";
+                break;
             case "update_user":
-                if (json.has("email")) {
-                    return "Dados em formato invalido";
-                }
-
-                obrigatorios = new String[]{
-                    "op", "token", "user", "password"
-                };
-                conhecidos = obrigatorios;
+                if (json.has("email")) return mensagemErro;
+                obrigatorios = new String[]{"op", "token", "user", "password"};
+                strings = obrigatorios;
                 break;
-
             case "delete_user":
-                obrigatorios = new String[]{
-                    "op", "token", "password"
-                };
-                conhecidos = obrigatorios;
+                obrigatorios = new String[]{"op", "token", "password"};
+                strings = obrigatorios;
                 break;
-
+            case "admin_read_user":
+            case "admin_delete_user":
+                obrigatorios = new String[]{"op", "token", "target_user"};
+                strings = obrigatorios;
+                break;
+            case "admin_update_user":
+                if (json.has("email")) return mensagemErro;
+                obrigatorios = new String[]{"op", "token", "target_user", "user", "password", "role"};
+                strings = obrigatorios;
+                break;
+            case "create_room":
+                obrigatorios = new String[]{"op", "token", "name", "capacity", "location", "resources"};
+                strings = new String[]{"op", "token", "name", "capacity", "location"};
+                exigeResources = true;
+                mensagemErro = "Dados da sala em formato invalido";
+                break;
+            case "read_room":
+            case "delete_room":
+                obrigatorios = new String[]{"op", "token", "room_id"};
+                strings = obrigatorios;
+                break;
+            case "update_room":
+                obrigatorios = new String[]{"op", "token", "room_id", "name", "capacity",
+                        "location", "resources", "room_status"};
+                strings = new String[]{"op", "token", "room_id", "name", "capacity",
+                        "location", "room_status"};
+                exigeResources = true;
+                mensagemErro = "Dados da sala em formato invalido";
+                break;
             default:
-                // A operação desconhecida será tratada no switch do run().
                 return null;
         }
 
-        // Verifica se os campos obrigatórios existem.
         for (String campo : obrigatorios) {
-            if (!json.has(campo)) {
-                return "Dados em formato invalido";
-            }
+            if (!json.has(campo)) return mensagemErro;
         }
-
-        // Valida os tipos apenas dos campos reconhecidos.
-        // Campos desconhecidos são ignorados.
-        for (String campo : conhecidos) {
+        for (String campo : strings) {
             JsonElement valor = json.get(campo);
-
-            if (valor == null
-                    || valor.isJsonNull()
-                    || !valor.isJsonPrimitive()
+            if (valor == null || valor.isJsonNull() || !valor.isJsonPrimitive()
                     || !valor.getAsJsonPrimitive().isString()) {
-                return "Dados em formato invalido";
+                return mensagemErro;
             }
         }
-
+        if (exigeResources) {
+            JsonElement resources = json.get("resources");
+            if (resources == null || !resources.isJsonArray()) {
+                return mensagemErro;
+            }
+            for (JsonElement item : resources.getAsJsonArray()) {
+                if (item == null || !item.isJsonPrimitive()
+                        || !item.getAsJsonPrimitive().isString()) {
+                    return mensagemErro;
+                }
+            }
+        }
         return null;
     }
-
 
 
 }

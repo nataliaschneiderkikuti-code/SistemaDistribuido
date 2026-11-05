@@ -8,6 +8,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 import java.security.SecureRandom;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class UserService {
     private static final String USER_REGEX =
@@ -20,7 +22,10 @@ public class UserService {
             "^[a-z0-9._-]+@[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$";
     
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final Object LOGIN_LOCK = new Object();
+    static final Object LOGIN_LOCK = new Object();
+    // Whitelist mantida pelo servidor: o cliente nunca determina suas permissoes.
+    private static final Set<String> TOKENS_ADMIN =
+            ConcurrentHashMap.newKeySet();
 
     public CadastroResultado cadastrarUsuario(
             String user,
@@ -225,6 +230,9 @@ public class UserService {
 
                                 statementExpirar.executeUpdate();
                             }
+                            if (tokenAtual != null) {
+                                TOKENS_ADMIN.remove(tokenAtual);
+                            }
                         }
 
                         // Gera um novo token
@@ -257,6 +265,12 @@ public class UserService {
                             );
 
                             statementAtualizar.executeUpdate();
+                        }
+
+                        if ("admin".equals(role)) {
+                            TOKENS_ADMIN.add(novoToken);
+                        } else {
+                            TOKENS_ADMIN.remove(novoToken);
                         }
 
                         return new LoginResultado(
@@ -349,6 +363,7 @@ public class UserService {
                     return LogoutResultado.TOKEN_INVALIDO;
                 }
 
+                TOKENS_ADMIN.remove(token);
                 return LogoutResultado.SUCESSO;
             }
 
@@ -555,6 +570,14 @@ public class UserService {
     public DeleteUserResultado deletarUsuario(
             String token,
             String password) {
+        synchronized (LOGIN_LOCK) {
+            return deletarUsuarioInterno(token, password);
+        }
+    }
+
+    private DeleteUserResultado deletarUsuarioInterno(
+            String token,
+            String password) {
 
         if (token == null || !token.matches("^[a-f0-9]{64}$")) {
             return new DeleteUserResultado(
@@ -647,6 +670,7 @@ public class UserService {
                 statement.executeUpdate();
             }
 
+            TOKENS_ADMIN.remove(token);
             return new DeleteUserResultado(
                 DeleteUserResultado.Status.SUCESSO
             );
@@ -661,6 +685,302 @@ public class UserService {
         }
     }
     
+
+    // EP-2: operacoes administrativas. Todas identificam o autor pelo token.
+    private String validarAdmin(Connection conexao, String token)
+            throws SQLException {
+        if (token == null || !token.matches("^[a-f0-9]{64}$")) {
+            return "400";
+        }
+        if (!validarERenovarToken(conexao, token)) {
+            return "401";
+        }
+        return TOKENS_ADMIN.contains(token) ? "200" : "403";
+    }
+
+    public OperationResult listarUsuariosAdmin(String token) {
+        try (Connection conexao = Database.conectar()) {
+            String acesso = validarAdmin(conexao, token);
+            if (!"200".equals(acesso)) {
+                return OperationResult.erro(acesso,
+                        "400".equals(acesso) ? "Token em formato invalido"
+                                : "401".equals(acesso) ? "Token invalido ou expirado"
+                                : "Permissao insuficiente");
+            }
+
+            List<Map<String, Object>> usuarios = new ArrayList<>();
+            String sql = "SELECT user, email, role FROM users ORDER BY user";
+            try (PreparedStatement ps = conexao.prepareStatement(sql);
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("user", rs.getString("user"));
+                    item.put("email", rs.getString("email"));
+                    item.put("role", rs.getString("role"));
+                    usuarios.add(item);
+                }
+            }
+            Map<String, Object> dados = new LinkedHashMap<>();
+            dados.put("count", String.valueOf(usuarios.size()));
+            dados.put("users", usuarios);
+            return OperationResult.sucesso(
+                    "Consulta realizada com sucesso", dados);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return OperationResult.erro("500", "Erro interno do servidor");
+        }
+    }
+
+    public OperationResult lerUsuarioAdmin(String token, String targetUser) {
+        if (targetUser == null || !targetUser.matches(USER_REGEX)) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+        try (Connection conexao = Database.conectar()) {
+            String acesso = validarAdmin(conexao, token);
+            if (!"200".equals(acesso)) {
+                return OperationResult.erro(acesso,
+                        "401".equals(acesso) ? "Token invalido ou expirado"
+                                : "400".equals(acesso) ? "Dados em formato invalido"
+                                : "Permissao insuficiente");
+            }
+            String sql = "SELECT user, email, role, created_at FROM users WHERE user = ?";
+            try (PreparedStatement ps = conexao.prepareStatement(sql)) {
+                ps.setString(1, targetUser);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return OperationResult.erro("404", "Usuario nao encontrado");
+                    }
+                    Map<String, Object> dados = new LinkedHashMap<>();
+                    dados.put("user", rs.getString("user"));
+                    dados.put("email", rs.getString("email"));
+                    dados.put("role", rs.getString("role"));
+                    dados.put("created_at", rs.getString("created_at"));
+                    return OperationResult.sucesso("Consulta realizada com sucesso", dados);
+                }
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return OperationResult.erro("500", "Erro interno do servidor");
+        }
+    }
+
+    public OperationResult atualizarUsuarioAdmin(
+            String token, String targetUser, String novoUsuario,
+            String novaSenha, String novoRole) {
+        synchronized (LOGIN_LOCK) {
+            return atualizarUsuarioAdminInterno(token, targetUser, novoUsuario, novaSenha, novoRole);
+        }
+    }
+
+    private OperationResult atualizarUsuarioAdminInterno(
+            String token, String targetUser, String novoUsuario,
+            String novaSenha, String novoRole) {
+
+        if (targetUser == null || !targetUser.matches(USER_REGEX)
+                || novoUsuario == null || novaSenha == null || novoRole == null) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+        if (novoUsuario.isEmpty() && novaSenha.isEmpty() && novoRole.isEmpty()) {
+            return OperationResult.erro("400", "Nenhum dado para atualizar");
+        }
+        if (!novoUsuario.isEmpty() && !novoUsuario.matches(USER_REGEX)) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+        if (!novaSenha.isEmpty() && !novaSenha.matches(PASSWORD_REGEX)) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+        if (!novoRole.isEmpty() && !novoRole.equals("user") && !novoRole.equals("admin")) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+
+        try (Connection conexao = Database.conectar()) {
+            conexao.setAutoCommit(false);
+            try {
+                String acesso = validarAdmin(conexao, token);
+                if (!"200".equals(acesso)) {
+                    if ("403".equals(acesso)) conexao.commit();
+                    else conexao.rollback();
+                    return OperationResult.erro(acesso,
+                            "401".equals(acesso) ? "Token invalido ou expirado"
+                                    : "400".equals(acesso) ? "Dados em formato invalido"
+                                    : "Permissao insuficiente");
+                }
+
+                int id;
+                String userAtual, roleAtual, tokenAlvo;
+                try (PreparedStatement ps = conexao.prepareStatement(
+                        "SELECT id, user, role, token FROM users WHERE user = ?")) {
+                    ps.setString(1, targetUser);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            conexao.commit();
+                            return OperationResult.erro("404", "Usuario nao encontrado");
+                        }
+                        id = rs.getInt("id");
+                        userAtual = rs.getString("user");
+                        roleAtual = rs.getString("role");
+                        tokenAlvo = rs.getString("token");
+                    }
+                }
+
+                String userFinal = novoUsuario.isEmpty() ? userAtual : novoUsuario;
+                String roleFinal = novoRole.isEmpty() ? roleAtual : novoRole;
+                if (!userFinal.equals(userAtual)) {
+                    try (PreparedStatement ps = conexao.prepareStatement(
+                            "SELECT id FROM users WHERE user = ? AND id <> ?")) {
+                        ps.setString(1, userFinal);
+                        ps.setInt(2, id);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                conexao.commit();
+                                return OperationResult.erro("409", "Usuario ja esta em uso");
+                            }
+                        }
+                    }
+                }
+
+                if ("admin".equals(roleAtual) && "user".equals(roleFinal)) {
+                    try (PreparedStatement ps = conexao.prepareStatement(
+                            "SELECT COUNT(*) FROM users WHERE role = 'admin'");
+                         ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && rs.getInt(1) <= 1) {
+                            conexao.commit();
+                            return OperationResult.erro("403",
+                                    "Nao e possivel remover o ultimo administrador");
+                        }
+                    }
+                }
+
+                String sql = """
+                    UPDATE users
+                    SET user = ?, password = ?, role = ?
+                    WHERE id = ?
+                    """;
+                try (PreparedStatement ps = conexao.prepareStatement(sql)) {
+                    ps.setString(1, userFinal);
+                    ps.setString(2, novaSenha.isEmpty() ? buscarSenha(conexao, id) : novaSenha);
+                    ps.setString(3, roleFinal);
+                    ps.setInt(4, id);
+                    ps.executeUpdate();
+                }
+
+                conexao.commit();
+                if (tokenAlvo != null) {
+                    if ("admin".equals(roleFinal)) TOKENS_ADMIN.add(tokenAlvo);
+                    else TOKENS_ADMIN.remove(tokenAlvo);
+                }
+                return OperationResult.sucesso("Dados atualizados com sucesso", null);
+            } catch (SQLException | RuntimeException e) {
+                conexao.rollback();
+                throw e;
+            } finally {
+                conexao.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return OperationResult.erro("500", "Erro interno do servidor");
+        }
+    }
+
+    private String buscarSenha(Connection conexao, int id) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement(
+                "SELECT password FROM users WHERE id = ?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : "";
+            }
+        }
+    }
+
+    public OperationResult deletarUsuarioAdmin(String token, String targetUser) {
+        synchronized (LOGIN_LOCK) {
+            return deletarUsuarioAdminInterno(token, targetUser);
+        }
+    }
+
+    private OperationResult deletarUsuarioAdminInterno(String token, String targetUser) {
+        if (targetUser == null || !targetUser.matches(USER_REGEX)) {
+            return OperationResult.erro("400", "Dados em formato invalido");
+        }
+        try (Connection conexao = Database.conectar()) {
+            conexao.setAutoCommit(false);
+            try {
+                String acesso = validarAdmin(conexao, token);
+                if (!"200".equals(acesso)) {
+                    if ("403".equals(acesso)) conexao.commit();
+                    else conexao.rollback();
+                    return OperationResult.erro(acesso,
+                            "401".equals(acesso) ? "Token invalido ou expirado"
+                                    : "400".equals(acesso) ? "Dados em formato invalido"
+                                    : "Permissao insuficiente");
+                }
+
+                String roleAlvo, tokenAlvo;
+                try (PreparedStatement ps = conexao.prepareStatement(
+                        "SELECT role, token FROM users WHERE user = ?")) {
+                    ps.setString(1, targetUser);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            conexao.commit();
+                            return OperationResult.erro("404", "Usuario nao encontrado");
+                        }
+                        roleAlvo = rs.getString("role");
+                        tokenAlvo = rs.getString("token");
+                    }
+                }
+
+                if ("admin".equals(roleAlvo)) {
+                    try (PreparedStatement ps = conexao.prepareStatement(
+                            "SELECT COUNT(*) FROM users WHERE role = 'admin'");
+                         ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && rs.getInt(1) <= 1) {
+                            conexao.commit();
+                            return OperationResult.erro("403",
+                                    "Nao e possivel remover o ultimo administrador");
+                        }
+                    }
+                }
+
+                try (PreparedStatement ps = conexao.prepareStatement(
+                        "DELETE FROM users WHERE user = ?")) {
+                    ps.setString(1, targetUser);
+                    ps.executeUpdate();
+                }
+                conexao.commit();
+                if (tokenAlvo != null) TOKENS_ADMIN.remove(tokenAlvo);
+                return OperationResult.sucesso("Usuario removido com sucesso", null);
+            } catch (SQLException | RuntimeException e) {
+                conexao.rollback();
+                throw e;
+            } finally {
+                conexao.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return OperationResult.erro("500", "Erro interno do servidor");
+        }
+    }
+
+    // Usado pelo RoomService: token valido (200), expirado (401), sem permissao (403).
+    public String verificarAdmin(String token) {
+        try (Connection conexao = Database.conectar()) {
+            return validarAdmin(conexao, token);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return "500";
+        }
+    }
+
+    public String verificarTokenLogado(String token) {
+        if (token == null || !token.matches("^[a-f0-9]{64}$")) return "400";
+        try (Connection conexao = Database.conectar()) {
+            return validarERenovarToken(conexao, token) ? "200" : "401";
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return "500";
+        }
+    }
+
     private boolean validarERenovarToken(Connection conexao, String token)
             throws SQLException {
 
@@ -685,7 +1005,7 @@ public class UserService {
 
                 long trintaMinutos = 30 * 60 * 1000;
 
-                if (agora - ultimaAtividade > trintaMinutos) {
+                if (agora - ultimaAtividade >= trintaMinutos) {
 
                     String sqlExpirar = """
                         UPDATE users
@@ -701,6 +1021,7 @@ public class UserService {
                         expirar.executeUpdate();
                     }
 
+                    TOKENS_ADMIN.remove(token);
                     return false;
                 }
 
