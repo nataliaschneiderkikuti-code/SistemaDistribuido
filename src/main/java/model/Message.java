@@ -23,6 +23,10 @@ public class Message {
     private List<String> resources;
     private List<Map<String, Object>> users;
     private List<Map<String, Object>> rooms;
+    private List<String> slots;
+    private List<Map<String, Object>> reservations;
+    private List<Map<String, Object>> agenda;
+    private String date, start_time, end_time, topic, participants, reservation_id, available, scope, min_capacity;
 
     public Message() {}
     public Message(String op) { this.op = op; }
@@ -65,4 +69,16 @@ public class Message {
     public void setUsers(List<Map<String, Object>> users) { this.users = users; }
     public List<Map<String, Object>> getRooms() { return rooms; }
     public void setRooms(List<Map<String, Object>> rooms) { this.rooms = rooms; }
+    public List<String> getSlots() { return slots; } public void setSlots(List<String> v) { slots=v; }
+    public List<Map<String,Object>> getReservations(){return reservations;} public void setReservations(List<Map<String,Object>> v){reservations=v;}
+    public List<Map<String,Object>> getAgenda(){return agenda;} public void setAgenda(List<Map<String,Object>> v){agenda=v;}
+    public String getDate(){return date;} public void setDate(String v){date=v;}
+    public String getStartTime(){return start_time;} public void setStartTime(String v){start_time=v;}
+    public String getEndTime(){return end_time;} public void setEndTime(String v){end_time=v;}
+    public String getTopic(){return topic;} public void setTopic(String v){topic=v;}
+    public String getParticipants(){return participants;} public void setParticipants(String v){participants=v;}
+    public String getReservationId(){return reservation_id;} public void setReservationId(String v){reservation_id=v;}
+    public String getAvailable(){return available;} public void setAvailable(String v){available=v;}
+    public String getScope(){return scope;} public void setScope(String v){scope=v;}
+    public String getMinCapacity(){return min_capacity;} public void setMinCapacity(String v){min_capacity=v;}
 }

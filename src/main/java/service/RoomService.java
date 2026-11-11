@@ -1,238 +1,92 @@
 package service;
 
 import database.Database;
-import java.sql.*;
-import java.util.*;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import java.lang.reflect.Type;
+import java.sql.*;
+import java.time.LocalDate;
+import java.util.*;
 
 public class RoomService {
-    private static final String NAME_REGEX = "^[A-Za-z0-9 -]{1,30}$";
-    private static final String CAPACITY_REGEX = "^[1-9][0-9]{0,3}$";
-    private static final String LOCATION_REGEX = "^[A-Za-z0-9 ,.-]{1,60}$";
-    private static final Gson GSON = new Gson();
-    private static final Type RESOURCE_LIST = new TypeToken<List<String>>(){}.getType();
-    private final UserService userService = new UserService();
+    private static final String NAME="^[A-Za-z0-9 -]{1,30}$", CAP="^[1-9][0-9]{0,3}$", LOC="^[A-Za-z0-9 ,.-]{1,60}$";
+    private static final Gson G=new Gson();
+    private static final Type LIST=new TypeToken<List<String>>(){}.getType();
+    private final UserService users=new UserService();
+    private final ReservationService reservations=new ReservationService();
 
-    public OperationResult criarSala(String token, String name, String capacity,
-            String location, List<String> resources) {
-        synchronized (UserService.LOGIN_LOCK) {
-            return criarSalaInterno(token, name, capacity, location, resources);
-        }
+    public OperationResult criarSala(String token,String name,String capacity,String location,List<String> resources,List<String> slots) {
+        if(!validarDados(name,capacity,location,resources)||!HorarioUtfpr.validarSlots(slots))return OperationResult.erro("400","Dados da sala em formato invalido");
+        String auth=users.verificarAdmin(token);if(!"200".equals(auth))return erroAcesso(auth);
+        try(Connection c=Database.conectar()){
+            try(PreparedStatement p=c.prepareStatement("SELECT id FROM rooms WHERE name=?")){p.setString(1,name);try(ResultSet r=p.executeQuery()){if(r.next())return OperationResult.erro("409","Sala ja cadastrada");}}
+            try(PreparedStatement p=c.prepareStatement("INSERT INTO rooms(name,capacity,location,resources,room_status,slots) VALUES(?,?,?,?, 'active',?)",Statement.RETURN_GENERATED_KEYS)){
+                p.setString(1,name);p.setString(2,capacity);p.setString(3,location);p.setString(4,G.toJson(resources));p.setString(5,G.toJson(slots));p.executeUpdate();try(ResultSet r=p.getGeneratedKeys()){return OperationResult.criado("Sala cadastrada com sucesso",map("room_id",r.next()?String.valueOf(r.getLong(1)):""));}}
+        }catch(SQLException e){e.printStackTrace();return OperationResult.erro("500","Erro interno do servidor");}
     }
-
-    private OperationResult criarSalaInterno(String token, String name, String capacity,
-            String location, List<String> resources) {
-        if (!validarSala(name, capacity, location, resources)) {
-            return OperationResult.erro("400", "Dados da sala em formato invalido");
-        }
-        String acesso = userService.verificarAdmin(token);
-        if (!"200".equals(acesso)) return erroSalaAcesso(acesso);
-        try (Connection c = Database.conectar()) {
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT id FROM rooms WHERE name = ?")) {
-                ps.setString(1, name);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) return OperationResult.erro("409", "Sala ja cadastrada");
+    public OperationResult listarSalas(String token,String date,String start,String end,String minCapacity) {
+        String auth=users.verificarTokenLogado(token);if(!"200".equals(auth))return OperationResult.erro("401","Token invalido ou expirado");
+        boolean trio=notEmpty(date)||notEmpty(start)||notEmpty(end);
+        if(trio&&(!notEmpty(date)||!notEmpty(start)||!notEmpty(end)||!HorarioUtfpr.dataValida(date)||!HorarioUtfpr.horarioValido(start,end))||notEmpty(minCapacity)&&!minCapacity.matches("^[1-9][0-9]{0,3}$"))return OperationResult.erro("400","Filtros em formato invalido");
+        try(Connection c=Database.conectar();PreparedStatement p=c.prepareStatement("SELECT * FROM rooms ORDER BY id");ResultSet r=p.executeQuery()){
+            List<Map<String,Object>> out=new ArrayList<>();while(r.next()){
+                Map<String,Object> m=mapear(r);if(notEmpty(minCapacity)&&Integer.parseInt((String)m.get("capacity"))<Integer.parseInt(minCapacity))continue;
+                if(trio){Map<String,String> room=Map.of("room_status",(String)m.get("room_status"),"slots",G.toJson(m.get("slots")));boolean ok="active".equals(room.get("room_status"))&&funcionamento(room,date,start,end)&&!ocupada(c,r.getLong("id"),date,start,end);m.put("available",String.valueOf(ok));}
+                out.add(m);
+            }return OperationResult.sucesso("Consulta realizada com sucesso",map("count",String.valueOf(out.size()),"rooms",out));
+        }catch(Exception e){e.printStackTrace();return OperationResult.erro("500","Erro interno do servidor");}
+    }
+    public OperationResult lerSala(String token,String roomId,String date) {
+        String auth=users.verificarTokenLogado(token);if(!"200".equals(auth))return OperationResult.erro("401","Token invalido ou expirado");
+        if(!id(roomId)||notEmpty(date)&&!HorarioUtfpr.dataValida(date))return OperationResult.erro("400","Dados em formato invalido");
+        try(Connection c=Database.conectar();PreparedStatement p=c.prepareStatement("SELECT * FROM rooms WHERE id=?")){p.setLong(1,Long.parseLong(roomId));try(ResultSet r=p.executeQuery()){if(!r.next())return OperationResult.erro("404","Sala nao encontrada");Map<String,Object> data=mapear(r);
+            if(notEmpty(date)){data.put("date",date);data.put("agenda",agenda(c,token,Long.parseLong(roomId),date,(List<String>)data.get("slots"),(String)data.get("room_status")));}
+            return OperationResult.sucesso("Consulta realizada com sucesso",data);}}
+        catch(Exception e){e.printStackTrace();return OperationResult.erro("500","Erro interno do servidor");}
+    }
+    public OperationResult atualizarSala(String token,String roomId,String name,String capacity,String location,List<String> resources,String status,List<String> slots) {
+        if(!id(roomId)||name==null||capacity==null||location==null||resources==null||status==null||resources.stream().anyMatch(Objects::isNull)||slots!=null&&slots.stream().anyMatch(Objects::isNull))return OperationResult.erro("400","Dados da sala em formato invalido");
+        if(!name.isEmpty()&&!name.matches(NAME)||!capacity.isEmpty()&&!capacity.matches(CAP)||!location.isEmpty()&&!location.matches(LOC)||!status.isEmpty()&&!status.matches("^(active|inactive)$")||slots!=null&&!slots.isEmpty()&&!HorarioUtfpr.validarSlots(slots))return OperationResult.erro("400","Dados da sala em formato invalido");
+        String auth=users.verificarAdmin(token);if(!"200".equals(auth))return erroAcesso(auth);
+        try(Connection c=Database.conectar()) {long id=Long.parseLong(roomId);Map<String,Object> old;
+            try(PreparedStatement p=c.prepareStatement("SELECT * FROM rooms WHERE id=?")){p.setLong(1,id);try(ResultSet r=p.executeQuery()){if(!r.next())return OperationResult.erro("404","Sala nao encontrada");old=mapear(r);}}
+            String n=name.isEmpty()?(String)old.get("name"):name,cap=capacity.isEmpty()?(String)old.get("capacity"):capacity,loc=location.isEmpty()?(String)old.get("location"):location,st=status.isEmpty()?(String)old.get("room_status"):status;
+            List<String> sl=slots==null||slots.isEmpty()?(List<String>)old.get("slots"):slots;
+            try(PreparedStatement p=c.prepareStatement("SELECT id FROM rooms WHERE name=? AND id<>?")){p.setString(1,n);p.setLong(2,id);try(ResultSet r=p.executeQuery()){if(r.next())return OperationResult.erro("409","Sala ja cadastrada");}}
+            try(PreparedStatement p=c.prepareStatement("UPDATE rooms SET name=?,capacity=?,location=?,resources=?,room_status=?,slots=? WHERE id=?")){p.setString(1,n);p.setString(2,cap);p.setString(3,loc);p.setString(4,G.toJson(resources));p.setString(5,st);p.setString(6,G.toJson(sl));p.setLong(7,id);p.executeUpdate();}
+            return OperationResult.sucesso("Sala atualizada com sucesso",null);
+        }catch(Exception e){e.printStackTrace();return OperationResult.erro("500","Erro interno do servidor");}
+    }
+    public OperationResult excluirSala(String token,String roomId) {
+        if(!id(roomId))return OperationResult.erro("400","Dados em formato invalido");String auth=users.verificarAdmin(token);if(!"200".equals(auth))return erroAcesso(auth);
+        try(Connection c=Database.conectar()){long id=Long.parseLong(roomId);try(PreparedStatement p=c.prepareStatement("SELECT id FROM rooms WHERE id=?")){p.setLong(1,id);try(ResultSet r=p.executeQuery()){if(!r.next())return OperationResult.erro("404","Sala nao encontrada");}}
+            try(PreparedStatement p=c.prepareStatement("SELECT id FROM reservations WHERE room_id=? AND datetime(date || ' ' || end_time) >= datetime('now','localtime') LIMIT 1")){p.setLong(1,id);try(ResultSet r=p.executeQuery()){if(r.next())return OperationResult.erro("409","Sala possui reservas ativas");}}
+            try(PreparedStatement p=c.prepareStatement("DELETE FROM reservations WHERE room_id=?")){p.setLong(1,id);p.executeUpdate();}
+            try(PreparedStatement p=c.prepareStatement("DELETE FROM rooms WHERE id=?")){p.setLong(1,id);p.executeUpdate();}return OperationResult.sucesso("Sala removida com sucesso",null);
+        }catch(Exception e){e.printStackTrace();return OperationResult.erro("500","Erro interno do servidor");}
+    }
+    private List<Map<String,Object>> agenda(Connection c,String token,long roomId,String date,List<String> slots,String status)throws Exception {
+        List<Map<String,Object>> result=new ArrayList<>();String currentUser=null;try(PreparedStatement p=c.prepareStatement("SELECT user FROM users WHERE token=?")){p.setString(1,token);try(ResultSet r=p.executeQuery()){if(r.next())currentUser=r.getString(1);}}
+        boolean isAdmin="200".equals(users.verificarAdmin(token));
+        for(HorarioUtfpr.Aula a:HorarioUtfpr.aulasDoDia(slots,LocalDate.parse(date))){Map<String,Object> item=new LinkedHashMap<>();item.put("slot",a.codigo());item.put("start_time",a.inicio());item.put("end_time",a.fim());
+            try(PreparedStatement p=c.prepareStatement("SELECT id,user FROM reservations WHERE room_id=? AND date=? AND start_time < ? AND end_time > ? LIMIT 1")){
+                p.setLong(1,roomId);p.setString(2,date);p.setString(3,a.fim());p.setString(4,a.inicio());
+                try(ResultSet r=p.executeQuery()){
+                    boolean reserved=r.next();
+                    if(reserved || !"active".equals(status)){
+                        item.put("slot_status","indisponivel");
+                        if(reserved){String owner=r.getString("user");item.put("user",owner);if(isAdmin||owner.equals(currentUser))item.put("reservation_id",String.valueOf(r.getLong("id")));}
+                    } else item.put("slot_status","livre");
                 }
             }
-            String sql = """
-                INSERT INTO rooms(name, capacity, location, resources, room_status)
-                VALUES(?, ?, ?, ?, 'active')
-                """;
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                ps.setString(1, name);
-                ps.setString(2, capacity);
-                ps.setString(3, location);
-                ps.setString(4, GSON.toJson(resources));
-                ps.executeUpdate();
-            }
-            String id;
-            try (PreparedStatement ps = c.prepareStatement("SELECT last_insert_rowid()");
-                 ResultSet rs = ps.executeQuery()) {
-                id = rs.next() ? String.valueOf(rs.getLong(1)) : "";
-            }
-            Map<String,Object> data = new LinkedHashMap<>();
-            data.put("room_id", id);
-            return OperationResult.criado("Sala cadastrada com sucesso", data);
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return OperationResult.erro("500", "Erro interno do servidor");
-        }
+            result.add(item);
+        }return result;
     }
-
-    public OperationResult listarSalas(String token) {
-        String acesso = userService.verificarTokenLogado(token);
-        if (!"200".equals(acesso)) return erroFiltrosAcesso(acesso);
-        try (Connection c = Database.conectar();
-             PreparedStatement ps = c.prepareStatement(
-                     "SELECT id, name, capacity, location, resources, room_status FROM rooms ORDER BY id");
-             ResultSet rs = ps.executeQuery()) {
-            List<Map<String,Object>> salas = new ArrayList<>();
-            while (rs.next()) salas.add(mapearSala(rs));
-            Map<String,Object> data = new LinkedHashMap<>();
-            data.put("count", String.valueOf(salas.size()));
-            data.put("rooms", salas);
-            return OperationResult.sucesso("Consulta realizada com sucesso", data);
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return OperationResult.erro("500", "Erro interno do servidor");
-        }
-    }
-
-    public OperationResult lerSala(String token, String roomId) {
-        String acesso = userService.verificarTokenLogado(token);
-        if (!"200".equals(acesso)) return erroDadosAcesso(acesso);
-        if (roomId == null || !roomId.matches("^[0-9]{1,10}$"))
-            return OperationResult.erro("400", "Dados em formato invalido");
-        try (Connection c = Database.conectar();
-             PreparedStatement ps = c.prepareStatement(
-                     "SELECT id, name, capacity, location, resources, room_status FROM rooms WHERE id = ?")) {
-            ps.setLong(1, Long.parseLong(roomId));
-            try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) return OperationResult.erro("404", "Sala nao encontrada");
-                Map<String,Object> data = mapearSala(rs);
-                return OperationResult.sucesso("Consulta realizada com sucesso", data);
-            }
-        } catch (SQLException | NumberFormatException e) {
-            e.printStackTrace();
-            return OperationResult.erro("500", "Erro interno do servidor");
-        }
-    }
-
-    public OperationResult atualizarSala(String token, String roomId, String name,
-            String capacity, String location, List<String> resources, String roomStatus) {
-        synchronized (UserService.LOGIN_LOCK) {
-            return atualizarSalaInterno(token, roomId, name, capacity, location, resources, roomStatus);
-        }
-    }
-
-    private OperationResult atualizarSalaInterno(String token, String roomId, String name,
-            String capacity, String location, List<String> resources, String roomStatus) {
-        if (roomId == null || !roomId.matches("^[0-9]{1,10}$")
-                || name == null || capacity == null || location == null
-                || resources == null || roomStatus == null
-                || resources.stream().anyMatch(Objects::isNull)) {
-            return OperationResult.erro("400", "Dados da sala em formato invalido");
-        }
-        if (!name.isEmpty() && !name.matches(NAME_REGEX)
-                || !capacity.isEmpty() && !capacity.matches(CAPACITY_REGEX)
-                || !location.isEmpty() && !location.matches(LOCATION_REGEX)
-                || !roomStatus.isEmpty() && !roomStatus.matches("^(active|inactive)$")) {
-            return OperationResult.erro("400", "Dados da sala em formato invalido");
-        }
-        String acesso = userService.verificarAdmin(token);
-        if (!"200".equals(acesso)) return erroSalaAcesso(acesso);
-        try (Connection c = Database.conectar()) {
-            long id = Long.parseLong(roomId);
-            String nomeAtual, capacidadeAtual, localAtual, statusAtual;
-            List<String> recursosAtuais;
-            try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT name, capacity, location, resources, room_status FROM rooms WHERE id = ?")) {
-                ps.setLong(1, id);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) return OperationResult.erro("404", "Sala nao encontrada");
-                    nomeAtual = rs.getString("name");
-                    capacidadeAtual = rs.getString("capacity");
-                    localAtual = rs.getString("location");
-                    recursosAtuais = GSON.fromJson(rs.getString("resources"), RESOURCE_LIST);
-                    statusAtual = rs.getString("room_status");
-                }
-            }
-            String nomeFinal = name.isEmpty() ? nomeAtual : name;
-            String capacidadeFinal = capacity.isEmpty() ? capacidadeAtual : capacity;
-            String localFinal = location.isEmpty() ? localAtual : location;
-            String statusFinal = roomStatus.isEmpty() ? statusAtual : roomStatus;
-            if (!nomeFinal.equals(nomeAtual)) {
-                try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT id FROM rooms WHERE name = ? AND id <> ?")) {
-                    ps.setString(1, nomeFinal); ps.setLong(2, id);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) return OperationResult.erro("409", "Sala ja cadastrada");
-                    }
-                }
-            }
-            try (PreparedStatement ps = c.prepareStatement("""
-                    UPDATE rooms SET name = ?, capacity = ?, location = ?,
-                        resources = ?, room_status = ? WHERE id = ?
-                    """)) {
-                ps.setString(1, nomeFinal);
-                ps.setString(2, capacidadeFinal);
-                ps.setString(3, localFinal);
-                // O protocolo define resources como lista completa na atualizacao.
-                ps.setString(4, GSON.toJson(resources));
-                ps.setString(5, statusFinal);
-                ps.setLong(6, id);
-                ps.executeUpdate();
-            }
-            return OperationResult.sucesso("Sala atualizada com sucesso", null);
-        } catch (SQLException | NumberFormatException e) {
-            e.printStackTrace();
-            return OperationResult.erro("500", "Erro interno do servidor");
-        }
-    }
-
-    public OperationResult excluirSala(String token, String roomId) {
-        synchronized (UserService.LOGIN_LOCK) {
-            return excluirSalaInterno(token, roomId);
-        }
-    }
-
-    private OperationResult excluirSalaInterno(String token, String roomId) {
-        if (roomId == null || !roomId.matches("^[0-9]{1,10}$"))
-            return OperationResult.erro("400", "Dados em formato invalido");
-        String acesso = userService.verificarAdmin(token);
-        if (!"200".equals(acesso)) return erroDadosAcesso(acesso);
-        try (Connection c = Database.conectar();
-             PreparedStatement ps = c.prepareStatement("DELETE FROM rooms WHERE id = ?")) {
-            ps.setLong(1, Long.parseLong(roomId));
-            if (ps.executeUpdate() == 0)
-                return OperationResult.erro("404", "Sala nao encontrada");
-            return OperationResult.sucesso("Sala removida com sucesso", null);
-        } catch (SQLException | NumberFormatException e) {
-            e.printStackTrace();
-            return OperationResult.erro("500", "Erro interno do servidor");
-        }
-    }
-
-    private Map<String,Object> mapearSala(ResultSet rs) throws SQLException {
-        Map<String,Object> sala = new LinkedHashMap<>();
-        sala.put("room_id", String.valueOf(rs.getLong("id")));
-        sala.put("name", rs.getString("name"));
-        sala.put("capacity", rs.getString("capacity"));
-        sala.put("location", rs.getString("location"));
-        List<String> resources = GSON.fromJson(rs.getString("resources"), RESOURCE_LIST);
-        sala.put("resources", resources == null ? List.of() : resources);
-        sala.put("room_status", rs.getString("room_status"));
-        return sala;
-    }
-
-    private boolean validarSala(String name, String capacity, String location,
-            List<String> resources) {
-        return name != null && name.matches(NAME_REGEX)
-                && capacity != null && capacity.matches(CAPACITY_REGEX)
-                && location != null && location.matches(LOCATION_REGEX)
-                && resources != null && resources.stream().allMatch(Objects::nonNull);
-    }
-
-    private OperationResult erroSalaAcesso(String status) {
-        if ("401".equals(status)) return OperationResult.erro("401", "Token invalido ou expirado");
-        if ("400".equals(status)) return OperationResult.erro("400", "Dados da sala em formato invalido");
-        if ("403".equals(status)) return OperationResult.erro("403", "Permissao insuficiente");
-        return OperationResult.erro("500", "Erro interno do servidor");
-    }
-
-    private OperationResult erroFiltrosAcesso(String status) {
-        if ("401".equals(status)) return OperationResult.erro("401", "Token invalido ou expirado");
-        if ("400".equals(status)) return OperationResult.erro("400", "Filtros em formato invalido");
-        return OperationResult.erro("500", "Erro interno do servidor");
-    }
-
-    private OperationResult erroDadosAcesso(String status) {
-        if ("401".equals(status)) return OperationResult.erro("401", "Token invalido ou expirado");
-        if ("400".equals(status)) return OperationResult.erro("400", "Dados em formato invalido");
-        if ("403".equals(status)) return OperationResult.erro("403", "Permissao insuficiente");
-        return OperationResult.erro("500", "Erro interno do servidor");
-    }
+    private boolean funcionamento(Map<String,String> room,String date,String start,String end){List<String> allowed=G.fromJson(room.get("slots"),LIST);return allowed!=null&&allowed.containsAll(HorarioUtfpr.codigosOcupados(date,start,end))&&!HorarioUtfpr.codigosOcupados(date,start,end).isEmpty();}
+    private boolean ocupada(Connection c,long id,String date,String start,String end)throws SQLException{try(PreparedStatement p=c.prepareStatement("SELECT id FROM reservations WHERE room_id=? AND date=? AND start_time < ? AND end_time > ? LIMIT 1")){p.setLong(1,id);p.setString(2,date);p.setString(3,end);p.setString(4,start);try(ResultSet r=p.executeQuery()){return r.next();}}}
+    private Map<String,Object> mapear(ResultSet r)throws SQLException{Map<String,Object> m=new LinkedHashMap<>();m.put("room_id",String.valueOf(r.getLong("id")));m.put("name",r.getString("name"));m.put("capacity",r.getString("capacity"));m.put("location",r.getString("location"));List<String> res=G.fromJson(r.getString("resources"),LIST);m.put("resources",res==null?List.of():res);m.put("room_status",r.getString("room_status"));List<String> sl=G.fromJson(r.getString("slots"),LIST);m.put("slots",sl==null?List.of():sl);return m;}
+    private boolean validarDados(String n,String c,String l,List<String> r){return n!=null&&n.matches(NAME)&&c!=null&&c.matches(CAP)&&l!=null&&l.matches(LOC)&&r!=null&&r.stream().allMatch(Objects::nonNull);}
+    private boolean id(String s){return s!=null&&s.matches("^[0-9]{1,10}$");}private boolean notEmpty(String s){return s!=null&&!s.isEmpty();}
+    private OperationResult erroAcesso(String s){if("401".equals(s))return OperationResult.erro("401","Token invalido ou expirado");if("403".equals(s))return OperationResult.erro("403","Permissao insuficiente");return OperationResult.erro("500","Erro interno do servidor");}
+    private Map<String,Object> map(Object... a){Map<String,Object> m=new LinkedHashMap<>();for(int i=0;i<a.length;i+=2)m.put((String)a[i],a[i+1]);return m;}
 }

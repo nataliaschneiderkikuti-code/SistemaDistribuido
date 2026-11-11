@@ -658,6 +658,12 @@ public class UserService {
                 }
             }
 
+            try (PreparedStatement apagarReservas = conexao.prepareStatement(
+                    "DELETE FROM reservations WHERE user = (SELECT user FROM users WHERE id = ?)")) {
+                apagarReservas.setInt(1, id);
+                apagarReservas.executeUpdate();
+            }
+
             String sqlDelete = """
                 DELETE FROM users
                 WHERE id = ?
@@ -941,6 +947,11 @@ public class UserService {
                     }
                 }
 
+                try (PreparedStatement apagarReservas = conexao.prepareStatement(
+                        "DELETE FROM reservations WHERE user = ?")) {
+                    apagarReservas.setString(1, targetUser);
+                    apagarReservas.executeUpdate();
+                }
                 try (PreparedStatement ps = conexao.prepareStatement(
                         "DELETE FROM users WHERE user = ?")) {
                     ps.setString(1, targetUser);

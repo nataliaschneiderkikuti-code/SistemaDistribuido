@@ -43,10 +43,35 @@ public class Database {
                     capacity TEXT NOT NULL,
                     location TEXT NOT NULL,
                     resources TEXT NOT NULL,
-                    room_status TEXT NOT NULL DEFAULT 'active'
+                    room_status TEXT NOT NULL DEFAULT 'active',
+                    slots TEXT NOT NULL DEFAULT '[]'
                 )
                 """;
             statement.execute(sqlSalas);
+            // Migração compatível com bancos criados antes do protocolo 2.8.
+            boolean possuiSlots = false;
+            try (var colunas = statement.executeQuery("PRAGMA table_info(rooms)")) {
+                while (colunas.next()) if ("slots".equalsIgnoreCase(colunas.getString("name"))) possuiSlots = true;
+            }
+            if (!possuiSlots) statement.executeUpdate("ALTER TABLE rooms ADD COLUMN slots TEXT NOT NULL DEFAULT '[]'");
+
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS reservations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id INTEGER NOT NULL,
+                    user TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    participants TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+                    FOREIGN KEY(user) REFERENCES users(user) ON DELETE CASCADE
+                )
+                """);
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_reservations_room_date ON reservations(room_id, date)");
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_reservations_user ON reservations(user)");
 
             // Conta administrativa padrao definida na regra 3.15 do protocolo.
             int quantidadeAdmins;
