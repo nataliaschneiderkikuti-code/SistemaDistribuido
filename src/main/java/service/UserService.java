@@ -46,7 +46,7 @@ public class UserService {
             }
 
             // Validacao do email
-            if (email == null || !email.matches(EMAIL_REGEX)) {
+            if (email == null || email.length() > 100 || !email.matches(EMAIL_REGEX)) {
                 return CadastroResultado.EMAIL_INVALIDO;
             }
 
@@ -141,7 +141,7 @@ public class UserService {
             try {
 
                 // Validação do email
-                if (email == null || !email.matches(EMAIL_REGEX)) {
+                if (email == null || email.length() > 100 || !email.matches(EMAIL_REGEX)) {
                     return new LoginResultado(
                             LoginResultado.Status.EMAIL_INVALIDO
                     );
@@ -594,6 +594,8 @@ public class UserService {
         }
 
         try (Connection conexao = Database.conectar()) {
+            conexao.setAutoCommit(false);
+            try {
 
             if (!validarERenovarToken(conexao, token)) {
                 return new DeleteUserResultado(
@@ -658,28 +660,32 @@ public class UserService {
                 }
             }
 
+            // Regra 3.13: remover todas as reservas (passadas e futuras)
+            // e a conta na mesma transacao, evitando exclusao parcial.
             try (PreparedStatement apagarReservas = conexao.prepareStatement(
                     "DELETE FROM reservations WHERE user = (SELECT user FROM users WHERE id = ?)")) {
                 apagarReservas.setInt(1, id);
                 apagarReservas.executeUpdate();
             }
 
-            String sqlDelete = """
-                DELETE FROM users
-                WHERE id = ?
-                """;
-
             try (PreparedStatement statement =
-                    conexao.prepareStatement(sqlDelete)) {
-
+                    conexao.prepareStatement("DELETE FROM users WHERE id = ?")) {
                 statement.setInt(1, id);
                 statement.executeUpdate();
             }
 
+            conexao.commit();
             TOKENS_ADMIN.remove(token);
             return new DeleteUserResultado(
                 DeleteUserResultado.Status.SUCESSO
             );
+
+            } catch (SQLException | RuntimeException e) {
+                conexao.rollback();
+                throw e;
+            } finally {
+                conexao.setAutoCommit(true);
+            }
 
         } catch (SQLException e) {
 

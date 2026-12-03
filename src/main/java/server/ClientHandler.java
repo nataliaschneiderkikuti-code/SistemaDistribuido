@@ -44,10 +44,17 @@ public class ClientHandler implements Runnable {
     @Override
     public void run() {
 
-        System.out.println(
-                "Thread iniciada: "
-                + Thread.currentThread().getName()
-        );
+        ServerFrame.log("Thread iniciada: " + Thread.currentThread().getName());
+
+        try {
+            // O protocolo encerra apenas a conexao apos 300 s sem atividade;
+            // o token permanece valido no banco.
+            socket.setSoTimeout(300_000);
+        } catch (IOException e) {
+            ServerFrame.log("Nao foi possivel configurar timeout: " + e.getMessage());
+            try { socket.close(); } catch (IOException ignored) {}
+            return;
+        }
 
         try (
             InputStream input = socket.getInputStream();
@@ -78,8 +85,7 @@ public class ClientHandler implements Runnable {
 
                 String jsonRecebido = linha.texto;
 
-                System.out.println("Recebido do cliente:");
-                System.out.println(jsonRecebido);
+                ServerFrame.logReceived(jsonRecebido);
 
                 
         Message mensagem;
@@ -114,7 +120,9 @@ public class ClientHandler implements Runnable {
                 resposta.setStatus("400");
                 resposta.setMessage(erroCampos);
 
-                writer.print(JsonUtil.toJson(resposta));
+                String jsonResposta = JsonUtil.toJson(resposta);
+                ServerFrame.logSent(jsonResposta);
+                writer.print(jsonResposta);
                 writer.print('\n');
                 writer.flush();
                 continue;
@@ -137,9 +145,7 @@ public class ClientHandler implements Runnable {
                     continue;
                 }
 
-                System.out.println(
-                        "Operacao recebida: " + mensagem.getOp()
-                );
+                ServerFrame.log("Operacao recebida: " + mensagem.getOp());
 
                 Message resposta;
 
@@ -218,7 +224,9 @@ public class ClientHandler implements Runnable {
                         resposta = respostaOperacao("read_reservation", reservationService.lerReserva(mensagem.getToken(), mensagem.getReservationId()));
                         break;
                     case "update_reservation":
-                        resposta = respostaOperacao("update_reservation", reservationService.atualizarReserva(mensagem.getToken(), mensagem.getReservationId(), mensagem.getStartTime(), mensagem.getEndTime(), mensagem.getTopic(), mensagem.getParticipants()));
+                        resposta = respostaOperacao("update_reservation", reservationService.atualizarReserva(mensagem.getToken(), mensagem.getReservationId(),
+                                mensagem.getStartTime(), mensagem.getEndTime(), mensagem.getTopic(),
+                                mensagem.getParticipants(), mensagem.getRoomId(), mensagem.getDate()));
                         break;
                     case "delete_reservation":
                         resposta = respostaOperacao("delete_reservation", reservationService.excluirReserva(mensagem.getToken(), mensagem.getReservationId()));
@@ -231,8 +239,7 @@ public class ClientHandler implements Runnable {
 
                 String jsonResposta = JsonUtil.toJson(resposta);
 
-                System.out.println("Enviando para o cliente:");
-                System.out.println(jsonResposta);
+                ServerFrame.logSent(jsonResposta);
 
                 // Envia LF (\n) explicitamente, inclusive no Windows.
                 writer.print(jsonResposta);
@@ -242,10 +249,7 @@ public class ClientHandler implements Runnable {
 
         } catch (IOException e) {
 
-            System.out.println(
-                    "Erro na conexao com o cliente: "
-                    + e.getMessage()
-            );
+            ServerFrame.log("Erro na conexao com o cliente: " + e.getMessage());
 
         } finally {
 
@@ -255,7 +259,7 @@ public class ClientHandler implements Runnable {
                 // Ignora erro ao fechar socket.
             }
 
-            System.out.println("Cliente desconectado.");
+            ServerFrame.log("Cliente desconectado.");
         }
     }
 
@@ -700,7 +704,9 @@ public class ClientHandler implements Runnable {
     private Message processarUpdateRoom(Message m) {
         return respostaOperacao("update_room",
                 roomService.atualizarSala(m.getToken(), m.getRoomId(), m.getName(),
-                        m.getCapacity(), m.getLocation(), m.getResources(), m.getRoomStatus(), m.getSlots()));
+                        m.getCapacity(), m.getLocation(),
+                        m.getResources() == null ? List.of() : m.getResources(),
+                        m.getRoomStatus(), m.getSlots()));
     }
 
     private Message processarDeleteRoom(Message m) {
@@ -784,8 +790,9 @@ public class ClientHandler implements Runnable {
             String mensagemErro) {
 
         Message resposta = criarErro(mensagemErro);
-
-        writer.print(JsonUtil.toJson(resposta));
+        String json = JsonUtil.toJson(resposta);
+        ServerFrame.logSent(json);
+        writer.print(json);
         writer.print('\n');
         writer.flush();
     }
@@ -803,8 +810,8 @@ public class ClientHandler implements Runnable {
         required.put("admin_read_user",new String[]{"op","token","target_user"}); required.put("admin_delete_user",new String[]{"op","token","target_user"});
         required.put("admin_update_user",new String[]{"op","token","target_user","user","password","role"});
         required.put("create_room",new String[]{"op","token","name","capacity","location","resources","slots"});
-        required.put("read_room",new String[]{"op","token","room_id"}); required.put("delete_room",new String[]{"op","token","room_id"});
-        required.put("update_room",new String[]{"op","token","room_id","name","capacity","location","resources","room_status"});
+        required.put("read_room",new String[]{"op","token"}); required.put("delete_room",new String[]{"op","token","room_id"});
+        required.put("update_room",new String[]{"op","token","room_id","name","capacity","location","room_status"});
         required.put("check_availability",new String[]{"op","token","room_id","date","start_time","end_time"});
         required.put("create_reservation",new String[]{"op","token","room_id","date","start_time","end_time","topic","participants"});
         required.put("read_reservation",new String[]{"op","token","reservation_id"}); required.put("delete_reservation",new String[]{"op","token","reservation_id"});
@@ -819,8 +826,20 @@ public class ClientHandler implements Runnable {
             if(key.equals("resources")||key.equals("slots")) { if(!json.get(key).isJsonArray())return msg; for(JsonElement e:json.getAsJsonArray(key))if(!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isString())return msg; }
             else if(!json.get(key).isJsonPrimitive()||!json.getAsJsonPrimitive(key).isString())return msg;
         }
-        for(String key:new String[]{"date","start_time","end_time","min_capacity","scope","room_id","target_user","reservation_id"}) { if(json.has(key)&&!json.get(key).isJsonNull()&&(!json.get(key).isJsonPrimitive()||!json.getAsJsonPrimitive(key).isString()))return msg; }
-        if(op.equals("update_room")&&json.has("slots")){if(!json.get("slots").isJsonArray())return msg;for(JsonElement e:json.getAsJsonArray("slots"))if(!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isString())return msg;}
+        for(String key:new String[]{"date","start_time","end_time","min_capacity","scope","room_id","target_user","reservation_id"}) {
+            if(json.has(key)&&(json.get(key).isJsonNull()||!json.get(key).isJsonPrimitive()||!json.getAsJsonPrimitive(key).isString()))return msg;
+        }
+        if(op.equals("update_room")) {
+            for (String lista : new String[]{"resources", "slots"}) {
+                if (json.has(lista)) {
+                    if (json.get(lista).isJsonNull() || !json.get(lista).isJsonArray()) return msg;
+                    for (JsonElement e : json.getAsJsonArray(lista)) {
+                        if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isString()) return msg;
+                    }
+                }
+            }
+        }
+        if(op.equals("update_user")&&json.has("email"))return msg;
         return null;
     }
 }
